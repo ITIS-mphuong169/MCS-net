@@ -113,3 +113,57 @@ def describe(mode, stats=None, num_classes=None):
                                                      stats['informed_fraction'], stats['mean_entropy_bits'],
                                                      math.log2(max(num_classes - 1, 2)))
     return 'SOFT_LABELS={}'.format(mode)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Ambiguity-aware contrastive learning (AMBIG_CON, train.py): MCS-Net's SCLM pulls same-style images together and pushes
+# every other style away equally hard. Neighbouring movements are not equally far apart (the same painter is filed under
+# Impressionism and Post-Impressionism), so here a pair of different styles is a partial positive, weighted by how often
+# the same artists work in both styles.
+
+def artist_style_counts(dataset, items, num_classes):
+    """items: [(rel, label)] of a training split -> (artists, C) float tensor of works per artist and style.
+    Files without an artist name are left out."""
+    rows = {}
+    for rel, y in items:
+        a = artist_of(dataset, rel)
+        if a is not None:
+            rows.setdefault(a, torch.zeros(num_classes))[y] += 1
+    return torch.stack(list(rows.values())) if rows else torch.zeros(0, num_classes)
+
+
+def style_affinity(counts):
+    """(artists, C) counts -> (C, C) affinity in [0, 1]: cosine similarity of the styles' artist profiles, so two
+    styles are close when the same artists paint in both. Diagonal 1; a style no artist shares with another is 0."""
+    cols = torch.nn.functional.normalize(counts.float().t(), dim=-1)
+    aff = (cols @ cols.t()).clamp(0, 1)
+    aff.fill_diagonal_(1.0)
+    return aff
+
+
+class AmbiguityContrastiveLoss(torch.nn.Module):
+    """Supervised contrastive loss with soft positives. For anchor i the target over the other images j of the batch
+    is proportional to w_ij = 1 for the same style and lam * affinity(y_i, y_j) otherwise; the loss is the cross
+    entropy between that target and softmax_j(cos(h_i, h_j) / tau). With lam = 0 this is exactly the SupCon form of
+    MCS-Net's SCLM (StyleContrastiveLoss). Anchors with no positive at all are skipped."""
+
+    def __init__(self, affinity, temperature=0.07, lam=0.5):
+        super().__init__()
+        self.register_buffer('affinity', affinity.float())
+        self.temperature, self.lam = temperature, lam
+
+    def forward(self, h, y):
+        h = torch.nn.functional.normalize(h.float(), dim=-1)
+        B = h.size(0)
+        self_mask = torch.eye(B, dtype=torch.bool, device=h.device)
+        sim = (h @ h.t() / self.temperature).masked_fill(self_mask, float('-inf'))
+        log_prob = torch.log_softmax(sim, dim=1).masked_fill(self_mask, 0.0)
+        same = y[:, None] == y[None, :]
+        w = torch.where(same, torch.ones_like(sim), self.lam * self.affinity.to(h.device)[y][:, y])
+        w = w.masked_fill(self_mask, 0.0)
+        total = w.sum(1)
+        valid = total > 0
+        if not valid.any():
+            return h.sum() * 0.
+        target = w[valid] / total[valid, None]
+        return -(target * log_prob[valid]).sum(1).mean()

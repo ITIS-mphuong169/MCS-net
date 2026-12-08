@@ -52,6 +52,12 @@ train_ce = nn.CrossEntropyLoss(label_smoothing=LABEL_SMOOTH)
 SOFT_LABELS = os.environ.get('SOFT_LABELS', '')
 assert SOFT_LABELS in ('', 'artist', 'text'), 'SOFT_LABELS must be artist or text'
 SOFT_TEXT_MATRIX = None  # (C, C) targets by label, SOFT_LABELS=text
+# AMBIG_CON=w (soft_labels.AmbiguityContrastiveLoss): adds w * ambiguity-aware contrastive loss on the normalised
+# image embedding, positives weighted by AMBIG_LAMBDA * style affinity. PLAIN_CLS + DATASETS path only; 0 = off.
+AMBIG_CON = float(os.environ.get('AMBIG_CON', 0))
+AMBIG_LAMBDA = float(os.environ.get('AMBIG_LAMBDA', 0.5))
+AMBIG_TAU = float(os.environ.get('AMBIG_TAU', 0.07))
+ambig_loss = None
 
 
 def soft_targets(y, d, t):
@@ -230,6 +236,9 @@ def main():
             "label_space": os.environ.get('LABEL_SPACE', 'union') if MULTI else None,
             "exclude_list": os.path.basename(os.environ.get('EXCLUDE_LIST', '')) or None,
             "views": os.environ.get('VIEWS', 'single'),
+            "split": os.environ.get('SPLIT', 'random'),
+            "ambig_con": AMBIG_CON,
+            "ambig_lambda": AMBIG_LAMBDA if AMBIG_CON else None,
             "detail_mag": int(os.environ.get('DETAIL_MAG', 2)),
             "detail_k": int(os.environ.get('DETAIL_K', 2)),
             "view_ce_weight": VIEW_CE_WEIGHT,
@@ -258,8 +267,18 @@ def main():
         DS_NAMES, DS_MASKS = info['datasets'], info['masks']
         if info.get('soft_stats'):
             wandb.config.update({'soft_stats': info['soft_stats']}, allow_val_change=True)
+        if AMBIG_CON > 0:
+            from soft_labels import AmbiguityContrastiveLoss
+            global ambig_loss
+            ambig_loss = AmbiguityContrastiveLoss(info['affinity'], AMBIG_TAU, AMBIG_LAMBDA).to(device)
+            aff = info['affinity'].clone().fill_diagonal_(0)
+            print('AMBIG_CON={}: closest style of each, e.g. '.format(AMBIG_CON) + ', '.join(
+                '{} -> {} ({:.2f})'.format(class_names[i], class_names[int(aff[i].argmax())], float(aff[i].max()))
+                for i in range(min(5, len(class_names)))))
     else:
         assert not SOFT_LABELS, 'SOFT_LABELS needs the DATASETS loader (DATASETS=wikiart)'
+        assert not AMBIG_CON, 'AMBIG_CON needs the DATASETS loader (DATASETS=wikiart)'
+        assert os.environ.get('SPLIT', 'random') == 'random', 'SPLIT=artist needs the DATASETS loader (DATASETS=wikiart)'
         dataloaders, dataset_sizes, class_names = get_data_loaders(config.DATA_DIR,
                                                                    batch_size=config.batch_size,
                                                                    num_workers=config.workers)
@@ -578,6 +597,8 @@ def train(**kwargs):
                 batch_loss = batch_loss + VIEW_CE_WEIGHT * train_loss(
                     y_pred_aux.flatten(0, 1), y.repeat_interleave(views),
                     None if t is None else t.repeat_interleave(views, dim=0))
+            if ambig_loss is not None:
+                batch_loss = batch_loss + AMBIG_CON * ambig_loss(h, y)
             y_pred_aug, y_aug, y_pred_aux, y_aux = y_pred_raw, y, y_pred_raw, y
         else:
             ##################################

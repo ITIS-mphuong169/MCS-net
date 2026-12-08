@@ -26,6 +26,18 @@ WikiArt's Analytical and Synthetic Cubism, which it was never labelled
 for. Accuracy is therefore always measured inside each dataset's own label
 space, comparable to a model trained on that dataset alone.
 
+SPLIT=random          (default) the seed-1231 image shuffle above.
+SPLIT=artist          artist-disjoint 80/10/10: every artist's works fall in
+                      one split only, so a test painting is never by an artist
+                      the model was trained on (the artist is read from the
+                      file name, see soft_labels.artist_of; a file without an
+                      artist name is its own group). Tests whether the model
+                      learned style or the painters' signatures.
+
+AMBIG_CON=w           (train.py) adds the ambiguity-aware contrastive loss;
+                      the loaders then also return the (C, C) style affinity
+                      of the training split in info['affinity'].
+
 EXCLUDE_LIST=file     relative image paths to drop (one per line, format
                       '<dataset>/<relative path>'), produced by dedup.py:
                       Pandora18k reuses WikiArt images, which would leak
@@ -147,6 +159,49 @@ def seed_split(n, seed=1231, val_split=0.1, test_split=0.1):
             'train': indices[num_val + num_test:]}
 
 
+def artist_split(rels, dataset, seed=1231, val_split=0.1, test_split=0.1):
+    """Artist-disjoint split of one dataset: artists are shuffled with `seed`
+    and dealt to val, then test, until each holds its share of the images;
+    every other artist is training. Same return format as seed_split."""
+    from soft_labels import artist_of
+    groups = {}
+    for i, rel in enumerate(rels):
+        a = artist_of(dataset, rel)
+        groups.setdefault(a if a is not None else '\0' + rel, []).append(i)
+    keys = sorted(groups)
+    random.Random(seed).shuffle(keys)
+    n = len(rels)
+    want = {'val': int(n * val_split), 'test': int(n * test_split)}
+    out = {'val': [], 'test': [], 'train': []}
+    for key in keys:
+        dest = next((s for s in ('val', 'test') if len(out[s]) < want[s]), 'train')
+        out[dest].extend(groups[key])
+    return out
+
+
+def split_indices(items, dataset, seed=1231):
+    mode = os.environ.get('SPLIT', 'random')
+    assert mode in ('random', 'artist'), 'SPLIT must be random or artist'
+    if mode == 'artist':
+        return artist_split([rel for rel, _ in items], dataset, seed)
+    return seed_split(len(items), seed)
+
+
+def report_split(name, items, idx, class_names):
+    """Artists per split and the classes a split has no image of (rare styles can
+    vanish from val/test under an artist-disjoint split)."""
+    from soft_labels import artist_of
+    artists = {k: {artist_of(name, items[i][0]) for i in v} for k, v in idx.items()}
+    shared = (artists['train'] & (artists['val'] | artists['test'])) - {None}
+    print('{}: artists train/val/test {}/{}/{}, shared between train and val/test: {}'.format(
+        name, *[len(artists[k]) for k in ('train', 'val', 'test')], len(shared)))
+    present = {c for _, c in items}
+    for k, v in idx.items():
+        missing = sorted(present - {items[i][1] for i in v})
+        if missing:
+            print('  {} split has no image of: {}'.format(k, ', '.join(class_names[c] for c in missing)))
+
+
 class StyleDataset(Dataset):
     """Images of one source dataset. Returns (image, class index in the
     unified label space, dataset index) and, when the split has soft
@@ -204,14 +259,19 @@ def get_multi_loaders(batch_size=32, num_workers=4, seed=1231):
     soft = os.environ.get('SOFT_LABELS', '')
     assert soft in ('', 'artist', 'text'), 'SOFT_LABELS must be artist or text'
     soft_stats = {}
+    affinity_counts = []  # (artists, C) count matrices of the training splits, AMBIG_CON only
     splits = {'train': [], 'val': [], 'test': []}
     per_dataset_sizes = {}
     for di, (name, root, samples) in enumerate(listed):
         items = [(rel, class_to_idx[cname(s, name)]) for rel, s in samples]
         for _, c in items:
             masks[di, c] = True
-        idx = seed_split(len(items), seed)
+        idx = split_indices(items, name, seed)
+        report_split(name, items, idx, class_names)
         per_dataset_sizes[name] = {k: len(v) for k, v in idx.items()}
+        if float(os.environ.get('AMBIG_CON', 0)) > 0:
+            from soft_labels import artist_style_counts
+            affinity_counts.append(artist_style_counts(name, [items[i] for i in idx['train']], len(class_names)))
         for split in splits:
             split_items = [items[i] for i in idx[split]]
             targets = None
@@ -234,7 +294,10 @@ def get_multi_loaders(batch_size=32, num_workers=4, seed=1231):
         for k, ds in image_datasets.items()}
     dataset_sizes = {k: len(ds) for k, ds in image_datasets.items()}
     info = {'datasets': names, 'masks': masks, 'label_space': label_space, 'per_dataset_sizes': per_dataset_sizes,
-            'soft_stats': soft_stats}
+            'soft_stats': soft_stats, 'split': os.environ.get('SPLIT', 'random')}
+    if affinity_counts:
+        from soft_labels import style_affinity
+        info['affinity'] = style_affinity(torch.cat(affinity_counts, 0))
     print('label space: {} ({} classes)'.format(label_space, len(class_names)))
     return dataloaders, dataset_sizes, class_names, info
 

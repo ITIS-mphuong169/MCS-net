@@ -11,11 +11,18 @@ Cach nhanh nhat tren Windows: bam dup  server\\chay_clip.bat  (no goi lan luot c
     python server/clip.py train both                     2 run lien tiep: single roi detail, moi run 100 epoch
     python server/clip.py train single | detail | zoom   chay rieng tung run
     python server/clip.py train soft                     run single + nhan mem theo hoa si (SOFT_LABELS=artist)
+    python server/clip.py train ambig                    run single + hoc tuong phan theo muc mo ho (AMBIG_CON)
+    python server/clip.py train single --split artist    chia khong trung hoa si (SPLIT=artist)
+    Thu nhanh (8 epoch, 3 seed), vi du:
+        python server/clip.py train ambig --epochs 8 --seed 2 --split artist
     python server/clip.py eval both                      cham test ca hai (epoch cuoi + epoch val tot nhat) + McNemar,
                                                          ghi bang tom tat vao results/summary_clip.txt
     python server/clip.py eval single | detail | soft    cham test rieng tung run (+ McNemar voi single neu da cham)
     python server/clip.py eval wise                      WiSE-FT: tron trong so CLIP goc + run single, khong train (~35 phut)
 
+--split random|artist : random = cach chia cu (mac dinh); artist = moi hoa si chi o mot tap (train / val / test).
+--seed N, --split artist va --epochs khac 100 deu ghi vao ten run, nen cac run thu nhanh khong de len run chinh;
+eval phai dung CUNG --seed / --split / --epochs voi luc train.
 Tuy chon chung: --data <thu muc WikiArt>  --epochs 100  --mag 2  --arch b16|l14  --gpu 0  --workers N
                 --batch-size N --grad-accum N  --save-root <thu muc luu run>  --dry-run (chi in lenh, khong chay)
 Bi dung giua chung (mat dien, tat may): chay lai DUNG lenh cu (hoac chay lai chay_clip.bat), tu train tiep tu epoch cuoi.
@@ -40,7 +47,7 @@ ENTITY = 'phuongmt-b22cn641-h-c-vi-n-c-ng-ngh-b-u-ch-nh-vi-n-th-ng'
 # arch -> (timm name, run-tag prefix, results prefix)
 ARCHS = {'b16': ('vit_base_patch16_clip_quickgelu_224.openai', 'srv_clip', 'clip'),
          'l14': ('vit_large_patch14_clip_quickgelu_224.openai', 'srv_clipL', 'clipL')}
-MODES = ('single', 'detail', 'zoom', 'soft', 'wise')
+MODES = ('single', 'detail', 'zoom', 'soft', 'ambig', 'wise')
 RUN_DIR = 'wikiart_fullpaper_selfattn_abl_{}'   # train.py: save_root / this / (last.ckpt | model.ckpt)
 PACKAGES = ['timm', 'transformers', 'wandb', 'scikit-learn', 'tqdm', 'pillow', 'numpy']
 
@@ -105,7 +112,26 @@ def base_env(args):
     return env
 
 
+def variant(args):
+    """Suffix of run and result names for anything but the main recipe (seed 1, random split, 100 epochs), so pilot
+    runs never overwrite the main ones and eval finds the run it is asked for."""
+    s = ''
+    if args.split != 'random':
+        s += '_' + args.split
+    if args.epochs != 100:
+        s += '_ep{}'.format(args.epochs)
+    if args.seed != 1:
+        s += '_s{}'.format(args.seed)
+    return s
+
+
+def run_tag(args, mode):
+    return '{}_{}{}'.format(ARCHS[args.arch][1], mode, variant(args))
+
+
 def views_env(mode, args):
+    if mode == 'ambig':  # single view + ambiguity-aware contrastive loss (soft_labels.AmbiguityContrastiveLoss)
+        return {'VIEWS': 'single', 'AMBIG_CON': str(args.ambig_weight), 'AMBIG_LAMBDA': str(args.ambig_lambda)}
     if mode == 'soft':  # single view, artist-informed label smoothing (soft_labels.py)
         return {'VIEWS': 'single', 'SOFT_LABELS': 'artist'}
     if mode == 'single':
@@ -126,7 +152,7 @@ def batch_plan(args, mode, info):
     mem = info['mem'] if info else 12
     if args.arch == 'l14':
         return (8, 4) if mode == 'single' else (4, 8)
-    if mode in ('single', 'soft'):
+    if mode in ('single', 'soft', 'ambig'):
         return (32, 1) if mem >= 12 else (16, 2)
     if mem >= 40:
         return 32, 1
@@ -138,7 +164,7 @@ KEYS_SHOWN = {'CUDA_VISIBLE_DEVICES', 'DATA_DIR', 'SAVE_ROOT', 'BATCH_SIZE', 'GR
               'SCHED', 'WARMUP_EPOCHS', 'AMP', 'AMP_DTYPE', 'LABEL_SMOOTH', 'DROP_PATH', 'ABLATION_TAG', 'VIEWS', 'DETAIL_MAG',
               'DETAIL_K', 'DETAIL_K_EVAL', 'DETAIL_K_TEST', 'TRAIN_FRACTION', 'WANDB_MODE', 'INFER_CKPT', 'INFER_OUT',
               'INFER_TTA', 'PROBE_OUT', 'PROBE_MAGS', 'PROBE_TRAIN_LIMIT', 'PROBE_BS', 'SOFT_LABELS', 'WISE_OUT', 'WISE_ALPHAS',
-              'WISE_TEST'}
+              'WISE_TEST', 'SPLIT', 'AMBIG_CON', 'AMBIG_LAMBDA'}
 
 
 def run_cmd(cmd, env, args, label):
@@ -251,7 +277,7 @@ def train_env(args, mode, data, info):
                NET=netname, PLAIN_CLS='1', TEXT_INIT='1', LABEL_ATTN=str(args.label_attn), DATASETS='wikiart',
                LABEL_SPACE='union', OPTIM='adamw', BACKBONE_LR_MULT='0.01', WEIGHT_DECAY='0.05', SCHED='cosine',
                WARMUP_EPOCHS='2', AMP='1', AMP_DTYPE='bf16' if bf16 else 'fp16', LABEL_SMOOTH='0.1', DROP_PATH='0.1',
-               ABLATION_TAG='{}_{}'.format(tagp, mode))
+               ABLATION_TAG=run_tag(args, mode), SPLIT=args.split)
     env.update(views_env(mode, args))
     if mode == 'smoke':
         env.update(TRAIN_FRACTION='0.02', WANDB_MODE='offline')
@@ -273,7 +299,8 @@ def cmd_train(args):
         say('')
         say('=== {} | {} | GPU {} ({} GB) | batch {} x tich luy {} = {} anh | {} epoch | {} | du lieu {}'.format(
             mode, args.arch, args.gpu, info['mem'] if info else '?', bs, acc, bs * acc, env['EPOCHS'],
-            'nhan mem theo hoa si' if mode == 'soft' else 'mag x{}'.format(args.mag), data))
+            {'soft': 'nhan mem theo hoa si', 'ambig': 'tuong phan theo muc mo ho'}.get(mode, 'mag x{}'.format(args.mag))
+            + ' | chia ' + args.split, data))
         rc = run_cmd([sys.executable, str(REPO / 'train.py')], env, args, 'train.py ({})'.format(mode))
         if rc != 0:
             sys.exit('!! train.py loi (ma {}). Doc dong loi o tren; chay lai dung lenh cu se tiep tuc tu epoch cuoi.'.format(rc))
@@ -345,13 +372,13 @@ def recipe_env(args, data, netname):
     env = base_env(args)
     env.update(DATA_DIR=str(data), BATCH_SIZE=str(args.eval_batch), INFER_TTA='0', NET=netname, PLAIN_CLS='1',
                TEXT_INIT='1', LABEL_ATTN=str(args.label_attn), DATASETS='wikiart', LABEL_SPACE='union',
-               WORKERS=str(args.workers), VIEWS='single')
+               WORKERS=str(args.workers), VIEWS='single', SPLIT=args.split)
     return env
 
 
 def cmd_wise(args, data, netname, tagp, outp):
     """WiSE-FT (wise.py) on the single run's last checkpoint: no training, ~11 x 2 passes over val / test."""
-    src = save_root(args) / RUN_DIR.format('{}_single'.format(tagp)) / 'last.ckpt'
+    src = save_root(args) / RUN_DIR.format(run_tag(args, 'single')) / 'last.ckpt'
     if not src.is_file():
         say('!! Khong thay {} (can run single da xong)'.format(src))
         return
@@ -366,18 +393,20 @@ def cmd_wise(args, data, netname, tagp, outp):
 
 
 PAIRS = {'detail': 'detail (da gop toan canh + 9 manh)', 'zoom': 'zoom (doi chung)', 'soft': 'soft (nhan mem theo hoa si)',
+         'ambig': 'ambig (tuong phan theo muc mo ho)',
          'wise': 'WiSE-FT (alpha chon tren val)'}
 
 
 def cmd_eval(args):
     data = resolve_data(args)
     netname, tagp, outp = ARCHS[args.arch]
+    outp += variant(args)  # results and summary of a pilot / split / seed stay apart from the main ones
     modes = ['single', 'detail'] if args.mode == 'both' else [args.mode]
     if 'wise' in modes:
         cmd_wise(args, data, netname, tagp, outp)
         modes.remove('wise')
     for mode in modes:
-        run_dir = save_root(args) / RUN_DIR.format('{}_{}'.format(tagp, mode))
+        run_dir = save_root(args) / RUN_DIR.format(run_tag(args, mode))
         for which, fname in (('last', 'last.ckpt'), ('best', 'model.ckpt')):
             src = run_dir / fname
             if not src.is_file():
@@ -431,8 +460,8 @@ def cmd_eval(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('command', choices=['setup', 'login', 'check', 'probe', 'train', 'eval'])
-    ap.add_argument('mode', nargs='?', choices=['smoke', 'single', 'detail', 'zoom', 'soft', 'both', 'wise'],
-                    help='train: smoke|single|detail|zoom|soft|both   eval: single|detail|zoom|soft|both|wise')
+    ap.add_argument('mode', nargs='?', choices=['smoke', 'single', 'detail', 'zoom', 'soft', 'ambig', 'both', 'wise'],
+                    help='train: smoke|single|detail|zoom|soft|ambig|both   eval: single|detail|zoom|soft|ambig|both|wise')
     ap.add_argument('--data', help='thu muc WikiArt (co 27 thu muc phong cach)')
     ap.add_argument('--epochs', type=int, default=100)
     ap.add_argument('--mag', type=int, default=2, help='phong to cua manh chi tiet: 2 hoac 3 (theo VERDICT cua phep thu)')
@@ -445,14 +474,19 @@ def main():
     ap.add_argument('--eval-batch', type=int, default=16)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--label-attn', type=int, default=1, choices=[0, 1])
+    ap.add_argument('--split', choices=['random', 'artist'], default='random',
+                    help='random = cach chia cu; artist = khong trung hoa si giua train / val / test')
+    ap.add_argument('--ambig-weight', type=float, default=0.1, help='trong so loss tuong phan theo muc mo ho (ambig)')
+    ap.add_argument('--ambig-lambda', type=float, default=0.5,
+                    help='cap 2 phong cach khac nhau duoc tinh la duong tinh mot phan, toi da lambda (ambig)')
     ap.add_argument('--save-root', help='noi luu run (mac dinh ~/runs)')
     ap.add_argument('--results', help='noi luu ket qua (mac dinh ~/results)')
     ap.add_argument('--dry-run', action='store_true', help='chi in ra se chay gi, khong chay')
     args = ap.parse_args()
-    if args.command == 'train' and args.mode not in ('smoke', 'single', 'detail', 'zoom', 'soft', 'both'):
-        ap.error('train can mot MODE: smoke | single | detail | zoom | soft | both')
-    if args.command == 'eval' and args.mode not in ('single', 'detail', 'zoom', 'soft', 'both', 'wise'):
-        ap.error('eval can mot MODE: single | detail | zoom | soft | both | wise')
+    if args.command == 'train' and args.mode not in ('smoke', 'single', 'detail', 'zoom', 'soft', 'ambig', 'both'):
+        ap.error('train can mot MODE: smoke | single | detail | zoom | soft | ambig | both')
+    if args.command == 'eval' and args.mode not in ('single', 'detail', 'zoom', 'soft', 'ambig', 'both', 'wise'):
+        ap.error('eval can mot MODE: single | detail | zoom | soft | ambig | both | wise')
     if args.command in ('train', 'eval', 'probe') and not args.dry_run:
         keep_awake()
     {'setup': cmd_setup, 'login': cmd_login, 'check': cmd_check, 'probe': cmd_probe, 'train': cmd_train,
